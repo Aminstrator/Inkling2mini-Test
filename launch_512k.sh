@@ -4,32 +4,53 @@
 #   vision-512k preset: 512K context + Vision (image:4) + DFlash 2 (K=7)
 #                       + native tool calling, p16 concurrency.
 #
-# vLLM flags are byte-identical to CIRU scripts/serve.sh (vision-512k preset).
-# Two mode adaptations only:
+# vLLM flags are byte-identical to CIRU scripts/serve.sh (vision-512k preset);
+# the full flag-by-flag audit table lives in LAUNCH_FLAG_AUDIT.md.
+# Mode adaptations (all documented in DEPLOYMENT_NOTES.md):
 #   * pod-image mode: serve directly on 0.0.0.0:18753 inside the pod
 #     (serve.sh's inner command serves 0.0.0.0:8000 behind a docker -p mapping;
 #      without docker we keep the same flags on the public port directly).
-#   * auth: when binding 0.0.0.0 we REQUIRE --api-key (vLLM built-in flag) so
-#     the public EcoHash endpoint is never unauthenticated.
+#   * auth: when binding 0.0.0.0 we REQUIRE --api-key (vLLM built-in flag).
+#     Reachability model (docs.ecohash.com/api-reference/gpu-instances):
+#     the container port is exposed ONLY through EcoHash's authenticated
+#     service proxy (https://api.ecohash.com/gpu-instances/{id}/service/,
+#     eco_ bearer) or your own SSH tunnel — there is no documented direct
+#     public path. We keep vLLM-level auth ON by default; the proxy header
+#     behaviour is settled by the live test in DEPLOYMENT_NOTES §6b.
+#
+# This script REFUSES to start unless ecohash_init.sh wrote the READY marker
+# ($STATE_DIR/ready) — preparation failure can never be silently ignored.
 # =============================================================================
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/config/ciru_env.sh"
-ciru_ensure_dirs
-echo "== launch_512k ($(date -u '+%Y-%m-%d %H:%M:%SZ')) =="
-
 DRY_RUN=0
 [[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
+if [[ $DRY_RUN -eq 1 ]]; then
+  # dry-run must be inspectable anywhere (no persistent storage assumed)
+  LOG_DIR=/tmp; STATE_DIR=/tmp; KEY_FILE=/tmp/ciru_dryrun_api_key
+else
+  ciru_ensure_dirs
+fi
+echo "== launch_512k ($(date -u '+%Y-%m-%d %H:%M:%SZ')) =="
 
-# --- Preconditions -----------------------------------------------------------
+# --- Preparation gate: refuse to start if init did not complete --------------
 if [[ $DRY_RUN -eq 0 ]]; then
+  if ! ciru_marked ready; then
+    echo "ERROR: no READY marker in $STATE_DIR — ecohash_init.sh has not completed successfully." >&2
+    echo "       Run the init script again (or bash preflight_check.sh && bash setup_environment.sh &&" >&2
+    echo "       bash download_models.sh && bash prepare_ciru.sh) before launching." >&2
+    exit 1
+  fi
   [[ -f "$CIRU_REPO_DIR/serve.sh" ]] || { echo "ERROR: CIRU repo not staged at $CIRU_REPO_DIR — run prepare_ciru.sh" >&2; exit 1; }
   [[ -d "$TARGET_MODEL_DIR" && -f "$TARGET_MODEL_DIR/config.json" ]] || { echo "ERROR: target model missing — run download_models.sh" >&2; exit 1; }
   [[ -d "$DFLASH2_DIR" && -f "$DFLASH2_DIR/model.safetensors" ]] || { echo "ERROR: DFlash 2 missing — run download_models.sh" >&2; exit 1; }
 fi
 
 # --- API key (never expose unauthenticated) ----------------------------------
-if [[ "${REQUIRE_API_KEY}" == "1" ]]; then
+if [[ $DRY_RUN -eq 1 ]]; then
+  echo "(dry-run) API key handling skipped"
+elif [[ "${REQUIRE_API_KEY}" == "1" ]]; then
   if [[ -z "$CIRU_API_KEY" ]]; then
     if [[ -f "$KEY_FILE" ]] && [[ -s "$KEY_FILE" ]]; then
       CIRU_API_KEY="$(cat "$KEY_FILE")"
@@ -68,7 +89,12 @@ if [[ "$MODE" == "docker-mode" ]]; then
 fi
 
 # --- pod-image mode ----------------------------------------------------------
-VLLM_SITE=$(python3 -c "import vllm, os; print(os.path.dirname(vllm.__file__))" 2>/dev/null || echo '/usr/local/lib/python3.14/dist-packages/vllm')
+if [[ $DRY_RUN -eq 1 ]]; then
+  VLLM_SITE=$(python3 -c "import vllm, os; print(os.path.dirname(vllm.__file__))" 2>/dev/null || echo "<vllm-site: import failed in this environment>")
+else
+  VLLM_SITE=$(python3 -c "import vllm, os; print(os.path.dirname(vllm.__file__))" 2>/dev/null) \
+    || { echo "ERROR: vllm not importable — this pod is not the pinned CIRU image (pod-image mode impossible)." >&2; exit 1; }
+fi
 echo "pod-image mode; vLLM package: ${VLLM_SITE}"
 
 # Overlay must already be bound (prepare_ciru.sh). Fail fast if not.

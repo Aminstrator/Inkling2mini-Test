@@ -12,6 +12,11 @@
 # This script NEVER installs a different vLLM build: the CIRU overlay patches
 # 20 files onto a custom vLLM that already contains the Inkling2 base tree
 # (vllm/models/inkling2/...). Stock PyPI vLLM lacks that tree and would break.
+#
+# EcoHash platform note: changes under /etc or /usr/local do NOT persist
+# across pod boots (container FS is ephemeral; docs.ecohash.com init-scripts).
+# The overlay binding in prepare_ciru.sh is therefore re-run by ecohash_init.sh
+# on every boot — it is idempotent and takes seconds.
 # =============================================================================
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,17 +50,22 @@ if python3 -c "import vllm" >/dev/null 2>&1; then
   fi
   echo "Inkling2 base tree verified (8/8 anchor files present)."
 
-  # HF CLI helpers (safe to install into the pod; not a vLLM change)
-  if ! command -v hf >/dev/null 2>&1 && ! python3 -c "import huggingface_hub" >/dev/null 2>&1; then
-    echo "installing huggingface-hub CLI..."
-    if command -v uv >/dev/null 2>&1; then uv pip install --system -q "huggingface_hub[cli]" hf_transfer
-    else python3 -m pip install -q --no-input "huggingface_hub[cli]" hf_transfer; fi
+  # HF CLI helpers (safe to install into the pod; not a vLLM change).
+  # Skipped when model downloads are skipped (CIRU_INIT_SKIP_MODELS=1, sandbox/CI).
+  if [[ "${CIRU_INIT_SKIP_MODELS:-0}" != "1" ]]; then
+    if ! command -v hf >/dev/null 2>&1 && ! python3 -c "import huggingface_hub" >/dev/null 2>&1; then
+      echo "installing huggingface-hub CLI..."
+      if command -v uv >/dev/null 2>&1; then uv pip install --system -q "huggingface_hub[cli]" hf_transfer
+      else python3 -m pip install -q --no-input "huggingface_hub[cli]" hf_transfer; fi
+    fi
+    python3 -c "import hf_transfer" >/dev/null 2>&1 || {
+      command -v uv >/dev/null 2>&1 && uv pip install --system -q hf_transfer || \
+      python3 -m pip install -q --no-input hf_transfer || true
+    }
+    echo "HF download helpers ready."
+  else
+    echo "CIRU_INIT_SKIP_MODELS=1 — HF CLI setup skipped"
   fi
-  python3 -c "import hf_transfer" >/dev/null 2>&1 || {
-    command -v uv >/dev/null 2>&1 && uv pip install --system -q hf_transfer || \
-    python3 -m pip install -q --no-input hf_transfer || true
-  }
-  echo "HF download helpers ready."
 
 # --- Detect docker-mode ------------------------------------------------------
 elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then

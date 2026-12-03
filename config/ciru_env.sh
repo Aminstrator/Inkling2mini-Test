@@ -3,19 +3,24 @@
 # ciru_env.sh — shared configuration for CIRU Inkling-2-Mini on EcoHash
 # Part of the CIRU 512K deployment package. Sourced by every other script.
 #
-# All values below are taken verbatim from the CIRU repository
+# All engine/model values are taken verbatim from the CIRU repository
 # (github.com/ciru-ai/Inkling-2-Mini-CIRU-512K-1M-NVFP4-KV, commit dff576e,
-# "CIRU Blackwell Edition v3") and verified against external registries on
-# 2026-12-03. Nothing here is invented; where a value is an override knob it
-# is marked OPTIONAL.
+# "CIRU Blackwell Edition v3") and were verified against external registries
+# on 2026-12-03. EcoHash platform values are from docs.ecohash.com and
+# docs.ecohash.com/api-reference (GPU instances, storage, init scripts,
+# container images), checked 2026-12-03. Nothing here is invented; where a
+# value is an override knob it is marked OPTIONAL.
 # =============================================================================
 
 set -euo pipefail
 
 # -----------------------------------------------------------------------------
-# Paths. On EcoHash the recommended layout is a Cloud Drive mounted at
-# /workspace (persistent, survives instance termination). Override CIRU_ROOT
-# if you mount the drive elsewhere.
+# Paths. On EcoHash a Cloud Drive must be mounted at /workspace (persistent,
+# survives instance termination and recreation; container FS is ephemeral).
+# Override CIRU_ROOT if you mount the drive elsewhere.
+# NOTE: on whole-node instances EcoHash exposes an EPHEMERAL scratch at
+# /workspace — a Cloud Drive mounted there takes precedence and is what we
+# require (see ecohash_init.sh's mount guard).
 # -----------------------------------------------------------------------------
 CIRU_ROOT="${CIRU_ROOT:-/workspace/ciru}"
 MODEL_ROOT="${MODEL_ROOT:-$CIRU_ROOT/models}"
@@ -27,24 +32,62 @@ LOG_DIR="${LOG_DIR:-$CIRU_ROOT/logs}"
 RESULT_DIR="${RESULT_DIR:-$CIRU_ROOT/results}"
 KEY_FILE="${KEY_FILE:-$CIRU_ROOT/config/api_key}"
 CACHE_DIR="${CACHE_DIR:-$CIRU_ROOT/.cache/ciru-inkling}"   # Triton/FlashInfer JIT cache (serve.sh default: ~/.cache/ciru-inkling)
+STATE_DIR="${STATE_DIR:-$CIRU_ROOT/state}"                 # stage markers written ONLY after successful verification
 
 # -----------------------------------------------------------------------------
-# Endpoint. CIRU serve.sh maps host port -> container 8000. In pod-image mode
-# (no docker available) we serve directly on $PORT.
+# Deployment package source (used by ecohash_init.sh).
+#
+#   PRIMARY  : pinned GitHub commit archive of this repository (Aminstrator/
+#              Inkling2mini-Test). REQUIRES THE REPOSITORY TO BE PUBLIC
+#              (codeload is unauthenticated). If you keep the repo private,
+#              use the fallback tarball or attach a public mirror.
+#   FALLBACK : a manually uploaded tarball at $PKG_FALLBACK (package.sh
+#              output). Its SHA-256 must match PKG_FALLBACK_SHA256.
+#
+# PKG_COMMIT + PKG_SHA256 are pinned in the audit commit and must be updated
+# TOGETHER when the package changes (sandbox-tools/pin_package.py prints the
+# exact constants). This keeps bootstrap reproducible: no manual uploads.
 # -----------------------------------------------------------------------------
-BIND_HOST="${BIND_HOST:-0.0.0.0}"     # EcoHash public service endpoint
-PORT="${PORT:-18753}"                 # per project requirement
+PKG_REPO="Aminstrator/Inkling2mini-Test"
+PKG_COMMIT="${PKG_COMMIT:-__PKG_COMMIT_PLACEHOLDER__}"
+PKG_SHA256="${PKG_SHA256:-__PKG_SHA256_PLACEHOLDER__}"
+PKG_URL="https://codeload.github.com/${PKG_REPO}/tar.gz/${PKG_COMMIT}"
+PKG_FALLBACK="${PKG_FALLBACK:-/workspace/ciru-deploy-package.tar.gz}"
+PKG_FALLBACK_SHA256="${PKG_FALLBACK_SHA256:-}"
+REQUIRED_SCRIPTS=(launch_512k.sh config/ciru_env.sh preflight_check.sh setup_environment.sh download_models.sh prepare_ciru.sh verify_server.sh benchmark_512k.sh)
+
+# -----------------------------------------------------------------------------
+# Endpoint + EcoHash networking (verified against docs 2026-12-03).
+#
+#   * Raw GPU instances expose ONE container port through the platform proxy:
+#       https://api.ecohash.com/gpu-instances/{id}/service/
+#     (or /gpu-instances/{service_alias}/service/), backed by the
+#     `service_port` launch field (set it to 18753) — docs.ecohash.com/
+#     api-reference/gpu-instances. The console equivalent is the
+#     "Expose a public service URL" checkbox on the launch form.
+#   * The proxy is AUTHENTICATED WITH THE PLATFORM KEY
+#     (`Authorization: Bearer eco_...`, same key as the compute API).
+#   * Whether the proxy forwards the client's Authorization header verbatim
+#     to the container is NOT documented -> decided by a 4-case live test at
+#     first boot (see DEPLOYMENT_NOTES.md §6b). Until then we keep vLLM's own
+#     --api-key ENABLED: worst case requests through the proxy 401 until the
+#     header behaviour is confirmed and REQUIRE_API_KEY adjusted once.
+#   * There is NO documented direct public host:port path to a raw GPU
+#     instance — the container port is reachable only through the
+#     authenticated proxy or your own SSH tunnel. No unauthenticated bypass.
+# -----------------------------------------------------------------------------
+BIND_HOST="${BIND_HOST:-0.0.0.0}"     # service proxy requires 0.0.0.0, not 127.0.0.1 (docs: container-images)
+PORT="${PORT:-18753}"                 # per project requirement; set service_port=18753 at launch
 SERVED_NAME="${SERVED_NAME:-main}"    # serve.sh --served-name default
+ECOHASH_SERVICE_URL_TMPL='https://api.ecohash.com/gpu-instances/{INSTANCE_ID}/service/'
 
 # -----------------------------------------------------------------------------
 # Authentication.
 # REQUIRE_API_KEY=1 (default): launch_512k.sh guarantees the API is never
-# exposed unauthenticated -- it uses CIRU_API_KEY if set, otherwise generates
-# a random key and stores it in $KEY_FILE.
-# EcoHash platform note: EcoHash "User Inference" endpoints are fronted by the
-# platform and called with `Authorization: Bearer eco_...` against
-# https://api.ecohash.com/v1 (model id "<name>:<instance_id>"). A raw GPU
-# instance has no such platform proxy documented, hence the vLLM-level key.
+# exposed unauthenticated — it uses CIRU_API_KEY if set, otherwise generates
+# a random key and stores it in $KEY_FILE. Only turn this off AFTER the live
+# header test proves the platform proxy fronts the endpoint with eco_ auth
+# (a documented, acceptable security model — never run a bare 0.0.0.0 server).
 # -----------------------------------------------------------------------------
 REQUIRE_API_KEY="${REQUIRE_API_KEY:-1}"
 CIRU_API_KEY="${CIRU_API_KEY:-}"
@@ -54,20 +97,34 @@ CIRU_API_KEY="${CIRU_API_KEY:-}"
 # -----------------------------------------------------------------------------
 IMAGE="${VLLM_IMAGE:-vllm/vllm-openai:inkling-2-mini}"
 IMAGE_DIGEST="sha256:c2dc759f5984f69c1e2418c6af7c26eb756f5ed2a8934c768ae1253645d1449e"  # verified = Docker Hub tag digest 2026-12-03
+# Derived SSH image (see Dockerfile.ecohash-ssh + .github/workflows/build-ssh-image.yml):
+# identical layer chain + openssh-server + dispatch entrypoint. Built by
+# GitHub Actions from the pinned digest above.
+SSH_IMAGE="${SSH_IMAGE:-ghcr.io/aminstrator/inkling2-ecohash-ssh:c2dc759f-ssh}"
 HF_BUNDLE="jcbtc/Inkling-2-Mini-CIRU-512K-1M-NVFP4-KV"        # pre-quantized NVFP4 bundle (base: thinkingmachines/Inkling-2-Mini rev 6e7c8248)
-HF_DFLASH2="incoai/Inkling-2-Mini-DFlash2"                    # DFlash 2 drafter, sha 4f9088ea
+HF_DFLASH2="incoai/Inkling-2-Mini-DFlash2"                    # DFlash 2 drafter
 CIRU_REPO_URL="https://github.com/ciru-ai/Inkling-2-Mini-CIRU-512K-1M-NVFP4-KV"
-CIRU_TARBALL_URL="https://codeload.github.com/ciru-ai/Inkling-2-Mini-CIRU-512K-1M-NVFP4-KV/tar.gz/refs/heads/main"
+CIRU_REPO_COMMIT="dff576e1fe1e609866fb21d6f1c1e2e276e3485f"   # full sha of the pinned reference commit
+CIRU_TARBALL_URL="https://codeload.github.com/ciru-ai/Inkling-2-Mini-CIRU-512K-1M-NVFP4-KV/tar.gz/${CIRU_REPO_COMMIT}"
 
-# Expected download sizes (HF tree, 2026-12-03): bundle ~18.3 GB total
+# Expected sizes (HF tree, verified 2026-12-03): bundle ~18.3 GB total
 # (17.6 GB safetensors + 636 MB mtp + 26.2 MB tokenizer + small files);
-# DFlash2 ~0.5 GB (model.safetensors 494,983,424 B); Docker image ~9.97 GB
-# compressed amd64. Minimum free disk for models: 21 GB.
+# DFlash2 model.safetensors = 494,983,424 bytes (HF API, blobs=true).
+# Docker image ~9.97 GB compressed amd64. Minimum free disk for models: 21 GB.
 MIN_MODEL_DISK_GB="${MIN_MODEL_DISK_GB:-21}"
+DFLASH2_SIZE_BYTES="${DFLASH2_SIZE_BYTES:-494983424}"
+
+# EcoHash Cloud Drives come in FIXED tiers only: size_gb ∈ {50,100,200,300,400,500}
+# (docs.ecohash.com/api-reference/storage; billing daily per GB, ≈$0.10/GB·mo
+# => 50 GB ≈ $5/month). A custom 30 GB volume is NOT selectable.
+CLOUD_DRIVE_SIZES=(50 100 200 300 400 500)
+CLOUD_DRIVE_RECOMMEND_GB=50
 
 # -----------------------------------------------------------------------------
 # vision-512k preset constants — copied verbatim from scripts/serve.sh of the
-# CIRU repository. These reproduce the documented 512K configuration exactly.
+# CIRU repository (commit dff576e). These reproduce the documented 512K
+# configuration exactly. The full flag-by-flag audit lives in
+# LAUNCH_FLAG_AUDIT.md.
 # -----------------------------------------------------------------------------
 V512K_MAX_LEN=524288
 V512K_MAX_BATCHED=2048
@@ -122,5 +179,8 @@ ciru_log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "${
 
 ciru_ensure_dirs() {
   mkdir -p "$CIRU_ROOT" "$MODEL_ROOT" "$LOG_DIR" "$RESULT_DIR" \
-           "$(dirname "$KEY_FILE")" "$CACHE_DIR/flashinfer" "$CACHE_DIR/triton"
+           "$(dirname "$KEY_FILE")" "$CACHE_DIR/flashinfer" "$CACHE_DIR/triton" "$STATE_DIR"
 }
+
+ciru_mark() { mkdir -p "$STATE_DIR"; printf '%s\n' "$2" > "$STATE_DIR/$1"; }   # ciru_mark <marker> <detail>
+ciru_marked() { [[ -f "$STATE_DIR/$1" ]]; }

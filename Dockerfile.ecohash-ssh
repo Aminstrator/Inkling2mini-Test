@@ -1,0 +1,56 @@
+# =============================================================================
+# Dockerfile.ecohash-ssh — derived EcoHash SSH image.
+#
+# Base: the EXACT pinned CIRU engine image (digest-pinned, not a moving tag).
+# Everything below the base is inherited UNCHANGED:
+#   * CUDA 13.0.3 userland, NCCL 2.31.2, Python 3.14, uv-managed site-packages
+#   * the pinned vLLM build WITH the Inkling2 base tree (vllm/models/inkling2)
+#   * all CIRU overlay compatibility, WorkingDir /vllm-workspace, root user
+# Nothing vLLM/CUDA/Python is rebuilt, upgraded, or replaced.
+#
+# Added:
+#   * openssh-server (sshd) — EcoHash SSH needs OpenSSH in the image; the
+#     upstream image has none (registry forensics: zero ssh-related commands
+#     across all 113 history entries; see DEPLOYMENT_NOTES.md §5a).
+#   * tmux (recommended by EcoHash browser-terminal docs for long jobs).
+#   * a dispatch entrypoint that preserves `vllm serve` semantics AND lets
+#     platform boot commands run directly (docker/ecohash-entrypoint.sh).
+#   * sshd_config hardened to key-only root login (EcoHash injects the key
+#     you pass at launch; login is root via the documented tunnel).
+#
+# Build (no local Docker needed): GitHub Actions builds and pushes this to
+# ghcr.io on every push that touches it — see
+# docker/build-ssh-image.yml (activated by copying to .github/workflows/). Image produced:
+#   ghcr.io/aminstrator/inkling2-ecohash-ssh:c2dc759f-ssh
+# (tag name records the base-digest prefix it was built from).
+#
+# Verifiable WITHOUT a GPU or Docker daemon (all done in the sandbox):
+#   * base digest existence + manifest/config provenance (registry API)
+#   * Dockerfile + entrypoint logic (bash -n, manual review)
+#   * workflow YAML syntax
+# NOT verifiable here: apt install inside the actual image, sshd startup, GPU.
+# Those are covered by the workflow build log + first-boot preflight.
+# =============================================================================
+
+# syntax=docker/dockerfile:1
+FROM vllm/vllm-openai@sha256:c2dc759f5984f69c1e2418c6af7c26eb756f5ed2a8934c768ae1253645d1449e
+
+USER root
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends openssh-server tmux \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /run/sshd /root/.ssh \
+ && chmod 700 /root/.ssh \
+ && sed -ri 's/^#?[[:space:]]*PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config \
+ && sed -ri 's/^#?[[:space:]]*PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config \
+ && sed -ri 's/^#?[[:space:]]*PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+
+COPY docker/ecohash-entrypoint.sh /usr/local/bin/ecohash-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/ecohash-entrypoint.sh
+
+# Keep upstream WorkingDir. ENTRYPOINT is replaced by the dispatch wrapper
+# (upstream semantics preserved inside it); CMD is empty like upstream.
+WORKDIR /vllm-workspace
+ENTRYPOINT ["/usr/local/bin/ecohash-entrypoint.sh"]
+CMD []

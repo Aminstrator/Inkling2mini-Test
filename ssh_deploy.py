@@ -6,13 +6,23 @@ No OpenSSH client exists in this sandbox and no root to install one; paramiko
 provides SSH exec + SFTP, which covers command execution and file transfer
 (scp/rsync equivalents). Outbound SSH verified working (banner handshake OK).
 
+EcoHash context (docs.ecohash.com/api-reference/gpu-instances): SSH to a GPU
+instance is `ssh -o HostKeyAlias=ecohash-instance-<id> -p <port> root@<host>`
+and the instance object carries `ssh_host_fingerprint` / `ssh_known_hosts_line`.
+Pass the fingerprint via --host-key to pin the host key instead of trusting
+on first use. SSH only works on images that contain OpenSSH — launch with
+ghcr.io/aminstrator/inkling2-ecohash-ssh:c2dc759f-ssh (see DEPLOYMENT_NOTES §5).
+
 Usage:
-  python3 ssh_deploy.py --target "user@host[:port]" [--key PATH] upload
+  python3 ssh_deploy.py --target "user@host[:port]" [--key PATH] [--host-key SHA256:...] upload
   python3 ssh_deploy.py --target "user@host[:port]" [--key PATH] exec "bash /workspace/ciru/ciru-deploy/preflight_check.sh"
   python3 ssh_deploy.py --target "user@host[:port]" [--key PATH] deploy    # upload package + run full sequence
   python3 ssh_deploy.py --target "user@host[:port]" [--key PATH] fetch <remote_path> <local_path>
 """
 import argparse
+import base64
+import binascii
+import hashlib
 import os
 import stat as statmod
 import sys
@@ -39,12 +49,45 @@ def parse_target(t: str):
     return user or "root", host, int(port or 22)
 
 
+def _fingerprint_matches(host_key, expected):
+    """Compare an EcoHash SHA256:... fingerprint against the presented key."""
+    fp = hashlib.sha256(host_key.asbytes()).digest()
+    fp_b64 = base64.b64encode(fp).decode().rstrip("=")
+    expected = expected.strip()
+    if not expected.startswith("SHA256:"):
+        return False, fp_b64
+    exp = expected[len("SHA256:"):].rstrip("=")
+    return fp_b64 == exp, fp_b64
+
+
+class HostKeyGate(paramiko.MissingHostKeyPolicy):
+    """Accept the presented host key only if its fingerprint matches; else abort."""
+    def __init__(self, expected):
+        self.expected = expected
+
+    def is_missing_host_key(self, client, hostname, key):
+        return True
+
+    def missing_host_key(self, client, hostname, key):
+        ok, fp = _fingerprint_matches(key, self.expected)
+        if not ok:
+            print(f"[ssh] HOST KEY MISMATCH: presented SHA256:{fp} != expected {self.expected}", file=sys.stderr)
+            raise paramiko.SSHException("host key fingerprint mismatch — refusing to connect")
+        client._host_keys.add(hostname, "ssh-ed25519", key)
+        print(f"[ssh] host key verified: SHA256:{fp}")
+
+
 def connect(args):
     user, host, port = parse_target(args.target)
     key_path = args.key or DEFAULT_KEY
     print(f"[ssh] connecting {user}@{host}:{port} with key {key_path}")
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    if args.host_key:
+        client.set_missing_host_key_policy(HostKeyGate(args.host_key))
+    else:
+        print("[ssh] WARNING: --host-key not given; trusting host key on first use "
+              "(get ssh_host_fingerprint from the instance object to pin it)")
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     pkey = paramiko.Ed25519Key.from_private_key_file(key_path)
     client.connect(host, port=port, username=user, pkey=pkey,
                    timeout=30, banner_timeout=30, auth_timeout=30)
@@ -113,6 +156,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True, help="user@host[:port] (as given by EcoHash)")
     ap.add_argument("--key", default=None, help=f"private key path (default {DEFAULT_KEY})")
+    ap.add_argument("--host-key", default=None,
+                    help="expected host key fingerprint (SHA256:...) from the instance's ssh_host_fingerprint field")
     ap.add_argument("--remote-dir", default=REMOTE_PKG_DIR)
     ap.add_argument("action", choices=["upload", "exec", "deploy", "fetch"])
     ap.add_argument("extra", nargs="*", default=[])
