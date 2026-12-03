@@ -49,8 +49,8 @@ STATE_DIR="${STATE_DIR:-$CIRU_ROOT/state}"                 # stage markers writt
 # exact constants). This keeps bootstrap reproducible: no manual uploads.
 # -----------------------------------------------------------------------------
 PKG_REPO="Aminstrator/Inkling2mini-Test"
-PKG_COMMIT="${PKG_COMMIT:-__PKG_COMMIT_PLACEHOLDER__}"
-PKG_SHA256="${PKG_SHA256:-__PKG_SHA256_PLACEHOLDER__}"
+PKG_COMMIT="${PKG_COMMIT-9ab7087cf5e6c054fa84fe533bed9133a3c4fd4c}"
+PKG_SHA256="${PKG_SHA256-63ad188bf47143dcc0e2957e19b1af7a3ce1fff084fe67690cd06e9f869089f1}"
 PKG_URL="https://codeload.github.com/${PKG_REPO}/tar.gz/${PKG_COMMIT}"
 PKG_FALLBACK="${PKG_FALLBACK:-/workspace/ciru-deploy-package.tar.gz}"
 PKG_FALLBACK_SHA256="${PKG_FALLBACK_SHA256:-}"

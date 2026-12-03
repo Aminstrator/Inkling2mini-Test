@@ -93,7 +93,7 @@ if [[ $rc -ne 0 ]] && grep -q "NOT a mount point" "$TMP/s1.err"; then
 else bad "S1 no-mount guard did not trigger (exit $rc)"; cat "$TMP/s1.err"; fi
 # S2: test mount but no package source (init output lands in $CIRU_ROOT/logs/init.log after exec-tee)
 S2ROOT="$TMP/s2"
-CIRU_INIT_TEST=1 CIRU_MOUNT_TARGET=/dev/shm CIRU_MIN_FREE_GB=1 CIRU_ROOT="$S2ROOT" \
+CIRU_INIT_TEST=1 CIRU_MOUNT_TARGET=/dev/shm CIRU_MIN_FREE_GB=1 CIRU_ROOT="$S2ROOT" PKG_COMMIT="" PKG_SHA256="" \
   bash "$ROOT/ecohash_init.sh" >/dev/null 2>"$TMP/s2.err"; rc=$?
 if [[ $rc -ne 0 ]] && grep -q "no package source" "$S2ROOT/logs/init.log"; then
   ok "S2 missing package source dies fast (exit $rc)"
@@ -104,7 +104,7 @@ FALLBACK="/tmp/ciru-deploy-package.tar.gz"
 [[ -f "$FALLBACK" ]] || FALLBACK=$(ls "$ROOT"/../ciru-deploy-package-*.tar.gz | head -1)
 cp "$FALLBACK" "$TMP/corrupt.tar.gz"
 S3ROOT="$TMP/s3"
-CIRU_INIT_TEST=1 CIRU_MOUNT_TARGET=/dev/shm CIRU_MIN_FREE_GB=1 CIRU_ROOT="$S3ROOT" \
+CIRU_INIT_TEST=1 CIRU_MOUNT_TARGET=/dev/shm CIRU_MIN_FREE_GB=1 CIRU_ROOT="$S3ROOT" PKG_COMMIT="" PKG_SHA256="" \
   PKG_FALLBACK="$TMP/corrupt.tar.gz" PKG_FALLBACK_SHA256=$(printf 'a%.0s' $(seq 1 64)) \
   bash "$ROOT/ecohash_init.sh" >/dev/null 2>"$TMP/s3.err"; rc=$?
 if [[ $rc -ne 0 ]] && grep -q "SHA-256 mismatch" "$S3ROOT/logs/init.log"; then
@@ -116,7 +116,7 @@ tar -xzf "$FALLBACK" -C "$TMP/incomplete"
 rm -f "$TMP/incomplete/verify_server.sh"
 tar -czf "$TMP/incomplete.tar.gz" -C "$TMP/incomplete" .
 S4ROOT="$TMP/s4"
-CIRU_INIT_TEST=1 CIRU_MOUNT_TARGET=/dev/shm CIRU_MIN_FREE_GB=1 CIRU_ROOT="$S4ROOT" \
+CIRU_INIT_TEST=1 CIRU_MOUNT_TARGET=/dev/shm CIRU_MIN_FREE_GB=1 CIRU_ROOT="$S4ROOT" PKG_COMMIT="" PKG_SHA256="" \
   PKG_FALLBACK="$TMP/incomplete.tar.gz" \
   bash "$ROOT/ecohash_init.sh" >"$TMP/s4.out" 2>&1; rc=$?
 if [[ $rc -ne 0 ]] && grep -q "missing verify_server.sh" "$S4ROOT/logs/init.log" \
@@ -189,6 +189,18 @@ t1=$(bash -c "set -e; cd $TMP; case '/models/target' in /*|-*|\"\") echo vllm;; 
 [[ "$t1" == "vllm" ]] && ok "path argument dispatches to vllm serve (CIRU docker-mode preserved)" || bad "path dispatch wrong"
 t2=$(bash -c "case 'bash' in /*|-*|\"\") echo vllm;; *) echo exec;; esac")
 [[ "$t2" == "exec" ]] && ok "'bash ...' boot command dispatches straight through" || bad "bash dispatch wrong"
+
+hdr "13. production path end-to-end: pinned GitHub archive + SHA-256 (real download)"
+S7ROOT="$TMP/s7"
+env CIRU_INIT_TEST=1 CIRU_INIT_SKIP_MODELS=1 CIRU_MOUNT_TARGET=/dev/shm CIRU_MIN_FREE_GB=1 \
+    CIRU_ROOT="$S7ROOT" PYTHONPATH="$TMP/fakevllm" \
+    bash "$ROOT/ecohash_init.sh" >"$TMP/s7.out" 2>&1
+rc=$?
+if [[ $rc -eq 0 ]] \
+   && grep -q "pinned archive SHA-256 verified" "$S7ROOT/logs/init.log" \
+   && grep -q "INIT COMPLETE" "$S7ROOT/logs/init.log"; then
+  ok "S7 init fetched the pinned commit archive, verified SHA-256, and completed (exit 0)"
+else bad "S7 production-path simulation failed (exit $rc)"; tail -8 "$S7ROOT/logs/init.log" 2>/dev/null || tail -8 "$TMP/s7.out"; fi
 
 echo
 echo "=============================================================="
